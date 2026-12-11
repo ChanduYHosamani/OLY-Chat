@@ -1,6 +1,9 @@
 # OLY-Chat — Render Production Deployment Guide
 
-This guide describes how to deploy **OLY-Chat** on Render while keeping local XAMPP development working cleanly.
+OLY-Chat supports **two database systems** selected automatically via environment variables:
+
+- **Local Development (Default):** XAMPP MySQL (`mysql-connector-python`) when `DATABASE_URL` is not set.
+- **Cloud Production (Render):** Aiven PostgreSQL (`psycopg`) when `DATABASE_URL` is set.
 
 ---
 
@@ -23,43 +26,42 @@ Create a **Web Service** on Render connected to the GitHub repository (`ChanduYH
   ```
 
 > **Why `--workers 1 --threads 4`?**
-> - Keeps a single in-memory Olympic dataset index in RAM (instead of duplicating it across multiple worker processes), staying safely within Render's 512 MB starter/free memory limits.
-> - Keeps `ConversationStore` multi-turn session context consistent across consecutive user requests.
-> - Starts `preload_index()` in a background daemon thread automatically when imported by Gunicorn (`app:app`), so `/health` responds immediately with HTTP `200` while the dataset finishes indexing.
+> - Keeps a single in-memory Olympic dataset index in RAM (staying safely within Render's 512 MB starter/free memory limits).
+> - Keeps `ConversationStore` multi-turn session context consistent across consecutive requests.
+> - Starts `preload_index()` in a background daemon thread automatically when imported by Gunicorn (`app:app`), so `/health` responds immediately with HTTP `200`.
 
 ---
 
-## 2. Required Environment Variables
+## 2. Required Environment Variables (Render + Aiven PostgreSQL)
 
-Set these environment variables in the **Render Dashboard → Environment**:
+Set these environment variables in **Render Dashboard → Environment**:
 
 | Variable | Required | Description / Example |
 | --- | --- | --- |
 | `OPENAI_API_KEY` | Yes | Your OpenAI API key |
 | `FLASK_SECRET_KEY` | Yes | Long random string used to sign Flask session cookies |
-| `MYSQL_HOST` | Yes | Hostname of your external MySQL server |
-| `MYSQL_PORT` | Yes | MySQL port (typically `3306`, or provider-assigned port) |
-| `MYSQL_USER` | Yes | External MySQL username |
-| `MYSQL_PASSWORD` | Yes | External MySQL password |
-| `MYSQL_DATABASE` | Yes | Database name (e.g., `oly_chat`) |
+| `DATABASE_URL` | Yes | Aiven PostgreSQL connection URI (`postgres://...` or `postgresql://...`) |
 | `OPENAI_MODEL` | Optional | Defaults to `gpt-6-luna` |
 | `FLASK_DEBUG` | Optional | Keep unset or `false` in production |
-| `MYSQL_CONNECT_TIMEOUT` | Optional | Connection timeout in seconds (defaults to `10`) |
-| `MYSQL_SSL_CA` | Optional | Path to CA certificate `.pem` if your MySQL host requires TLS verification |
+| `DB_CONNECT_TIMEOUT` | Optional | Connection timeout in seconds (defaults to `10`) |
+| `PG_SSLMODE` | Optional | Override SSL mode if not already in `DATABASE_URL` (e.g., `require`, `verify-ca`) |
+| `PG_SSL_ROOTCERT` | Optional | Mounted path to Aiven CA `.pem` file if using `verify-ca` / `verify-full` |
 
 Render automatically injects `PORT` and `RENDER=true` at runtime.
 
 ---
 
-## 3. External MySQL Database Requirements
+## 3. Aiven PostgreSQL Setup & Schema
 
-Render does not provide a built-in managed MySQL service, so OLY-Chat requires an **external MySQL database** reachable over the internet (for example: Aiven, Railway MySQL, DigitalOcean Managed MySQL, AWS RDS, or SkySQL).
-
-1. **Network Access:** Allow inbound connections from Render (or configure TLS with `MYSQL_SSL_CA` as explained below).
-2. **Schema Setup:** Create the `users` and `chat_history` tables in your external MySQL database matching your exact local schema:
+1. **Automatic Schema Creation:** When `DATABASE_URL` is set, [database.py](database.py) automatically creates the `users` and `chat_history` tables (`CREATE TABLE IF NOT EXISTS`) and index on the first database connection.
+2. **Manual Schema Initialization (Optional):** You can also initialize tables manually using the standalone script:
+   ```bash
+   python init_postgres_db.py
+   ```
+3. **PostgreSQL Schema Created:**
    ```sql
    CREATE TABLE IF NOT EXISTS users (
-       id INT AUTO_INCREMENT PRIMARY KEY,
+       id SERIAL PRIMARY KEY,
        name VARCHAR(100) NOT NULL,
        email VARCHAR(150) NOT NULL UNIQUE,
        password_hash VARCHAR(255) NOT NULL,
@@ -67,40 +69,35 @@ Render does not provide a built-in managed MySQL service, so OLY-Chat requires a
    );
 
    CREATE TABLE IF NOT EXISTS chat_history (
-       id INT AUTO_INCREMENT PRIMARY KEY,
-       user_id INT NOT NULL,
+       id SERIAL PRIMARY KEY,
+       user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
        message TEXT NOT NULL,
        response TEXT NOT NULL,
-       created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+       created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
    );
+
+   CREATE INDEX IF NOT EXISTS idx_chat_history_user_id ON chat_history (user_id);
    ```
-3. **Dataset File:** Ensure `data/athlete_events_through_2026.csv` is committed in the Git repository so it is present in `data/` on Render (verify the actual CSV file is committed rather than a Git LFS pointer).
+
+### Aiven PostgreSQL SSL / TLS Configuration (`PG_SSL_ROOTCERT` / `MYSQL_SSL_CA`)
+
+- Aiven PostgreSQL connection URIs typically end with `?sslmode=require`, which works out of the box with `DATABASE_URL`.
+- If you enable strict CA verification (`sslmode=verify-ca` or `sslmode=verify-full`):
+  - **Important:** `PG_SSL_ROOTCERT` (and `MYSQL_SSL_CA` for MySQL) expects a **file path on disk**, **not** raw PEM certificate contents. Do **not** paste `-----BEGIN CERTIFICATE----- ...` text directly into an environment variable.
+  - Upload Aiven's `ca.pem` via **Render Dashboard → Environment → Secret Files** with filename `ca.pem` (mounted at `/etc/secrets/ca.pem`).
+  - Set `PG_SSL_ROOTCERT=/etc/secrets/ca.pem` (and `PG_SSLMODE=verify-ca` if not already in `DATABASE_URL`).
 
 ---
 
-## 4. MySQL SSL / TLS Configuration (`MYSQL_SSL_CA`)
+## 4. Dataset File Requirement
 
-Many managed cloud MySQL providers (such as Aiven, DigitalOcean Managed MySQL, SkySQL, and AWS RDS) require TLS/SSL using a Certificate Authority (CA) certificate.
-
-- **Important:** `MYSQL_SSL_CA` expects a **file path on disk**, **not** raw PEM certificate contents. Do **not** paste `-----BEGIN CERTIFICATE----- ...` text directly into the `MYSQL_SSL_CA` environment variable.
-- **Uploading the CA Certificate via Render Secret Files:**
-  1. Download your provider's CA certificate file (for example, `ca.pem`).
-  2. In the **Render Dashboard**, open your Web Service and go to **Environment → Secret Files**.
-  3. Click **Add Secret File**, set the filename to `ca.pem`, and paste the full PEM certificate contents into the Secret File editor.
-  4. Render mounts Secret Files at `/etc/secrets/<filename>` (for example, `/etc/secrets/ca.pem`).
-- **Configuring `MYSQL_SSL_CA`:**
-  1. In **Environment Variables**, add `MYSQL_SSL_CA` with the mounted file path:
-     ```text
-     MYSQL_SSL_CA=/etc/secrets/ca.pem
-     ```
-  2. When `MYSQL_SSL_CA` is set, [database.py](database.py) passes `ssl_ca` directly to `mysql.connector.connect(...)`. When left unset (such as in local XAMPP development), standard local connections work without an SSL certificate file.
+Ensure `data/athlete_events_through_2026.csv` is committed in the Git repository so it is present in `data/` on Render (verify the actual CSV file is committed rather than a Git LFS pointer).
 
 ---
 
-## 5. Local XAMPP Development
+## 5. Local Development (XAMPP MySQL)
 
-For local development with XAMPP MySQL, `database.py` defaults to:
+Local development uses **XAMPP MySQL** automatically whenever `DATABASE_URL` is not set:
 
 - `MYSQL_HOST=localhost`
 - `MYSQL_PORT=3306`
@@ -108,10 +105,29 @@ For local development with XAMPP MySQL, `database.py` defaults to:
 - `MYSQL_PASSWORD=` (empty)
 - `MYSQL_DATABASE=oly_chat`
 
-You can run locally using:
+Local MySQL schema (`oly_chat`):
+
+```sql
+CREATE TABLE IF NOT EXISTS users (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    name VARCHAR(100) NOT NULL,
+    email VARCHAR(150) NOT NULL UNIQUE,
+    password_hash VARCHAR(255) NOT NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS chat_history (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    user_id INT NOT NULL,
+    message TEXT NOT NULL,
+    response TEXT NOT NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+```
+
+Run locally with:
 
 ```powershell
 .\venv\Scripts\python.exe app.py
 ```
-
-Or copy `.env.example` to `.env` and fill in your local values (never commit `.env` to Git).

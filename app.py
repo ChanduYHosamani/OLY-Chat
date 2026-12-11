@@ -1,9 +1,8 @@
 from werkzeug.security import generate_password_hash, check_password_hash
-from database import get_db_connection
+from database import DB_ERRORS, get_db_connection
 from flask import Flask, render_template, request, jsonify, session
 from dotenv import load_dotenv
 from openai import OpenAI
-import mysql.connector
 import os
 import sys
 import threading
@@ -115,7 +114,7 @@ def register():
             "message": "Registration successful!"
         })
 
-    except mysql.connector.Error as db_err:
+    except DB_ERRORS as db_err:
         print("REGISTER DB ERROR:", db_err)
         return jsonify({
             "success": False,
@@ -188,7 +187,7 @@ def login():
             "message": f"Welcome back, {user['name']}!"
         })
 
-    except mysql.connector.Error as db_err:
+    except DB_ERRORS as db_err:
         print("LOGIN DB ERROR:", db_err)
         return jsonify({
             "success": False,

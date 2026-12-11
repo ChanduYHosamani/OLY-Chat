@@ -4,6 +4,8 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 import mysql.connector
+import psycopg
+from psycopg.rows import dict_row
 from werkzeug.security import generate_password_hash
 
 import app as oly_app
@@ -249,6 +251,8 @@ class TestConversationalRoutingAndSpeed(unittest.TestCase):
         with patch.dict(
             os.environ,
             {
+                "DATABASE_URL": "",
+                "DB_ENGINE": "",
                 "MYSQL_HOST": "db.example.com",
                 "MYSQL_PORT": "3307",
                 "MYSQL_USER": "oly_user",
@@ -258,6 +262,7 @@ class TestConversationalRoutingAndSpeed(unittest.TestCase):
             },
             clear=False,
         ), patch.object(database.mysql.connector, "connect") as mock_connect:
+            self.assertEqual(database.get_db_engine(), "mysql")
             database.get_db_connection()
             mock_connect.assert_called_once_with(
                 host="db.example.com",
@@ -267,6 +272,67 @@ class TestConversationalRoutingAndSpeed(unittest.TestCase):
                 database="oly_prod",
                 connection_timeout=15,
             )
+
+    def test_database_selects_postgres_from_database_url_and_wraps_cursor(self):
+        mock_raw_conn = MagicMock()
+        mock_init_cur = MagicMock()
+        mock_dict_cur = MagicMock()
+        mock_tuple_cur = MagicMock()
+        mock_raw_conn.cursor.side_effect = [mock_init_cur, mock_dict_cur, mock_tuple_cur]
+
+        database._PG_INITIALIZED_URLS.clear()
+
+        with patch.dict(
+            os.environ,
+            {
+                "DATABASE_URL": "postgres://user:pass@pg.aivencloud.com:12345/defaultdb",
+                "DB_ENGINE": "",
+                "DB_CONNECT_TIMEOUT": "12",
+                "PG_SSLMODE": "verify-ca",
+                "PG_SSL_ROOTCERT": "/etc/secrets/ca.pem",
+            },
+            clear=False,
+        ), patch.object(database.psycopg, "connect", return_value=mock_raw_conn) as mock_pg:
+            self.assertEqual(database.get_db_engine(), "postgres")
+            wrapped = database.get_db_connection()
+
+            mock_pg.assert_called_once_with(
+                "postgresql://user:pass@pg.aivencloud.com:12345/defaultdb",
+                connect_timeout=12,
+                sslmode="verify-ca",
+                sslrootcert="/etc/secrets/ca.pem",
+            )
+            # Schema statements executed during initial connect
+            self.assertEqual(
+                mock_init_cur.execute.call_count,
+                len(database.POSTGRES_SCHEMA_STATEMENTS),
+            )
+            mock_raw_conn.commit.assert_called_once()
+
+            # dictionary=True translates to psycopg dict_row factory
+            self.assertIs(wrapped.cursor(dictionary=True), mock_dict_cur)
+            self.assertIs(wrapped.cursor(), mock_tuple_cur)
+            self.assertEqual(mock_raw_conn.cursor.call_args_list[1].kwargs, {"row_factory": dict_row})
+            self.assertEqual(mock_raw_conn.cursor.call_args_list[2].kwargs, {})
+
+    def test_postgres_outage_returns_503_json_on_register_and_login(self):
+        with patch.object(
+            oly_app,
+            "get_db_connection",
+            side_effect=psycopg.OperationalError("Aiven PostgreSQL unreachable"),
+        ):
+            reg = self.client.post(
+                "/register",
+                json={"name": "Cloud User", "email": "cloud@example.com", "password": "secret"},
+            )
+            log = self.client.post(
+                "/login",
+                json={"email": "cloud@example.com", "password": "secret"},
+            )
+        self.assertEqual(reg.status_code, 503)
+        self.assertFalse(reg.get_json()["success"])
+        self.assertEqual(log.status_code, 503)
+        self.assertFalse(log.get_json()["success"])
 
     def test_cached_csv_lookup_speed(self):
         # Warm index once
