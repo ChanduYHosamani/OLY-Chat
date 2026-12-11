@@ -55,15 +55,15 @@ Render automatically injects `PORT` and `RENDER=true` at runtime.
 
 Render does not provide a built-in managed MySQL service, so OLY-Chat requires an **external MySQL database** reachable over the internet (for example: Aiven, Railway MySQL, DigitalOcean Managed MySQL, AWS RDS, or SkySQL).
 
-1. **Network Access:** Allow inbound connections from Render (or configure TLS with `MYSQL_SSL_CA` if required by your provider).
-2. **Schema Setup:** Create the `users` and `chat_history` tables in your external MySQL database matching your local schema:
+1. **Network Access:** Allow inbound connections from Render (or configure TLS with `MYSQL_SSL_CA` as explained below).
+2. **Schema Setup:** Create the `users` and `chat_history` tables in your external MySQL database matching your exact local schema:
    ```sql
    CREATE TABLE IF NOT EXISTS users (
        id INT AUTO_INCREMENT PRIMARY KEY,
-       name VARCHAR(255) NOT NULL,
-       email VARCHAR(255) NOT NULL UNIQUE,
+       name VARCHAR(100) NOT NULL,
+       email VARCHAR(150) NOT NULL UNIQUE,
        password_hash VARCHAR(255) NOT NULL,
-       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+       created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
    );
 
    CREATE TABLE IF NOT EXISTS chat_history (
@@ -71,15 +71,34 @@ Render does not provide a built-in managed MySQL service, so OLY-Chat requires a
        user_id INT NOT NULL,
        message TEXT NOT NULL,
        response TEXT NOT NULL,
-       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+       created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
    );
    ```
-3. **Dataset File:** Ensure `data/athlete_events_through_2026.csv` is committed in the Git repository so it is present in `/data` on Render (note: if Git rejects large files or you use Git LFS, verify the actual CSV file is present rather than an LFS pointer).
+3. **Dataset File:** Ensure `data/athlete_events_through_2026.csv` is committed in the Git repository so it is present in `data/` on Render (verify the actual CSV file is committed rather than a Git LFS pointer).
 
 ---
 
-## 4. Local XAMPP Development
+## 4. MySQL SSL / TLS Configuration (`MYSQL_SSL_CA`)
+
+Many managed cloud MySQL providers (such as Aiven, DigitalOcean Managed MySQL, SkySQL, and AWS RDS) require TLS/SSL using a Certificate Authority (CA) certificate.
+
+- **Important:** `MYSQL_SSL_CA` expects a **file path on disk**, **not** raw PEM certificate contents. Do **not** paste `-----BEGIN CERTIFICATE----- ...` text directly into the `MYSQL_SSL_CA` environment variable.
+- **Uploading the CA Certificate via Render Secret Files:**
+  1. Download your provider's CA certificate file (for example, `ca.pem`).
+  2. In the **Render Dashboard**, open your Web Service and go to **Environment → Secret Files**.
+  3. Click **Add Secret File**, set the filename to `ca.pem`, and paste the full PEM certificate contents into the Secret File editor.
+  4. Render mounts Secret Files at `/etc/secrets/<filename>` (for example, `/etc/secrets/ca.pem`).
+- **Configuring `MYSQL_SSL_CA`:**
+  1. In **Environment Variables**, add `MYSQL_SSL_CA` with the mounted file path:
+     ```text
+     MYSQL_SSL_CA=/etc/secrets/ca.pem
+     ```
+  2. When `MYSQL_SSL_CA` is set, [database.py](database.py) passes `ssl_ca` directly to `mysql.connector.connect(...)`. When left unset (such as in local XAMPP development), standard local connections work without an SSL certificate file.
+
+---
+
+## 5. Local XAMPP Development
 
 For local development with XAMPP MySQL, `database.py` defaults to:
 

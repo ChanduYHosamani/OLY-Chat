@@ -3,6 +3,9 @@ import time
 import unittest
 from unittest.mock import MagicMock, patch
 
+import mysql.connector
+from werkzeug.security import generate_password_hash
+
 import app as oly_app
 import chat_router
 import database
@@ -164,6 +167,83 @@ class TestConversationalRoutingAndSpeed(unittest.TestCase):
         self.assertEqual(res.status_code, 200)
         self.assertEqual(res.get_json(), {"status": "ok"})
         self.assertFalse(oly_app.app.debug)
+
+    def test_register_when_mysql_unavailable_returns_503_json(self):
+        with patch.object(
+            oly_app,
+            "get_db_connection",
+            side_effect=mysql.connector.errors.DatabaseError("Connection refused"),
+        ):
+            res = self.client.post(
+                "/register",
+                json={"name": "Alex", "email": "alex@example.com", "password": "secret"},
+            )
+        self.assertEqual(res.status_code, 503)
+        data = res.get_json()
+        self.assertIsNotNone(data)
+        self.assertFalse(data["success"])
+        self.assertIn("temporarily unavailable", data["message"].lower())
+
+    def test_login_when_mysql_unavailable_returns_503_json(self):
+        with patch.object(
+            oly_app,
+            "get_db_connection",
+            side_effect=mysql.connector.errors.DatabaseError("Connection refused"),
+        ):
+            res = self.client.post(
+                "/login",
+                json={"email": "alex@example.com", "password": "secret"},
+            )
+        self.assertEqual(res.status_code, 503)
+        data = res.get_json()
+        self.assertIsNotNone(data)
+        self.assertFalse(data["success"])
+        self.assertIn("temporarily unavailable", data["message"].lower())
+
+    def test_register_and_login_success_and_cleanup(self):
+        mock_cursor = MagicMock()
+        mock_cursor.fetchone.return_value = None
+        mock_conn = MagicMock()
+        mock_conn.cursor.return_value = mock_cursor
+
+        with patch.object(oly_app, "get_db_connection", return_value=mock_conn):
+            reg_res = self.client.post(
+                "/register",
+                json={"name": "Alex", "email": "alex@example.com", "password": "secret"},
+            )
+
+        self.assertEqual(reg_res.status_code, 200)
+        self.assertTrue(reg_res.get_json()["success"])
+        mock_conn.commit.assert_called_once()
+        mock_cursor.close.assert_called_once()
+        mock_conn.close.assert_called_once()
+
+        login_cursor = MagicMock()
+        login_cursor.fetchone.return_value = {
+            "id": 42,
+            "name": "Alex",
+            "email": "alex@example.com",
+            "password_hash": generate_password_hash("secret"),
+        }
+        login_conn = MagicMock()
+        login_conn.cursor.return_value = login_cursor
+
+        with patch.object(oly_app, "get_db_connection", return_value=login_conn):
+            login_res = self.client.post(
+                "/login",
+                json={"email": "alex@example.com", "password": "secret"},
+            )
+
+        self.assertEqual(login_res.status_code, 200)
+        self.assertTrue(login_res.get_json()["success"])
+        self.assertIn("Welcome back, Alex!", login_res.get_json()["message"])
+        login_cursor.close.assert_called_once()
+        login_conn.close.assert_called_once()
+
+        ses_res = self.client.get("/session").get_json()
+        self.assertTrue(ses_res["logged_in"])
+        self.assertEqual(ses_res["user_name"], "Alex")
+        self.client.post("/logout")
 
     def test_database_reads_mysql_env_vars(self):
         with patch.dict(

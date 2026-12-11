@@ -3,6 +3,7 @@ from database import get_db_connection
 from flask import Flask, render_template, request, jsonify, session
 from dotenv import load_dotenv
 from openai import OpenAI
+import mysql.connector
 import os
 import sys
 import threading
@@ -79,10 +80,13 @@ def register():
             "message": "All fields are required."
         })
 
-    connection = get_db_connection()
-    cursor = connection.cursor()
+    connection = None
+    cursor = None
 
     try:
+        connection = get_db_connection()
+        cursor = connection.cursor()
+
         cursor.execute(
             "SELECT id FROM users WHERE email = %s",
             (email,)
@@ -111,9 +115,25 @@ def register():
             "message": "Registration successful!"
         })
 
+    except mysql.connector.Error as db_err:
+        print("REGISTER DB ERROR:", db_err)
+        return jsonify({
+            "success": False,
+            "message": "Database service is temporarily unavailable. Please try again shortly."
+        }), 503
+
+    except Exception as e:
+        print("REGISTER ERROR:", e)
+        return jsonify({
+            "success": False,
+            "message": "Unable to complete registration right now."
+        }), 500
+
     finally:
-        cursor.close()
-        connection.close()
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
 
 # ===============================
 # LOGIN
@@ -133,10 +153,13 @@ def login():
             "message": "Email and password are required."
         })
 
-    connection = get_db_connection()
-    cursor = connection.cursor(dictionary=True)
+    connection = None
+    cursor = None
 
     try:
+        connection = get_db_connection()
+        cursor = connection.cursor(dictionary=True)
+
         cursor.execute(
             """
             SELECT id, name, email, password_hash
@@ -165,9 +188,25 @@ def login():
             "message": f"Welcome back, {user['name']}!"
         })
 
+    except mysql.connector.Error as db_err:
+        print("LOGIN DB ERROR:", db_err)
+        return jsonify({
+            "success": False,
+            "message": "Database service is temporarily unavailable. Please try again shortly."
+        }), 503
+
+    except Exception as e:
+        print("LOGIN ERROR:", e)
+        return jsonify({
+            "success": False,
+            "message": "Unable to complete login right now."
+        }), 500
+
     finally:
-        cursor.close()
-        connection.close()
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
 
 
 
