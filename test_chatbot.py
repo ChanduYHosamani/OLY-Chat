@@ -1,9 +1,11 @@
+import os
 import time
 import unittest
 from unittest.mock import MagicMock, patch
 
 import app as oly_app
 import chat_router
+import database
 import olympic_data
 
 
@@ -157,6 +159,35 @@ class TestConversationalRoutingAndSpeed(unittest.TestCase):
         self.assertEqual(nc.status_code, 200)
         self.assertTrue(nc.get_json()["success"])
 
+    def test_health_endpoint_and_production_defaults(self):
+        res = self.client.get("/health")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.get_json(), {"status": "ok"})
+        self.assertFalse(oly_app.app.debug)
+
+    def test_database_reads_mysql_env_vars(self):
+        with patch.dict(
+            os.environ,
+            {
+                "MYSQL_HOST": "db.example.com",
+                "MYSQL_PORT": "3307",
+                "MYSQL_USER": "oly_user",
+                "MYSQL_PASSWORD": "secret",
+                "MYSQL_DATABASE": "oly_prod",
+                "MYSQL_CONNECT_TIMEOUT": "15",
+            },
+            clear=False,
+        ), patch.object(database.mysql.connector, "connect") as mock_connect:
+            database.get_db_connection()
+            mock_connect.assert_called_once_with(
+                host="db.example.com",
+                port=3307,
+                user="oly_user",
+                password="secret",
+                database="oly_prod",
+                connection_timeout=15,
+            )
+
     def test_cached_csv_lookup_speed(self):
         # Warm index once
         olympic_data.preload_index()
@@ -166,6 +197,12 @@ class TestConversationalRoutingAndSpeed(unittest.TestCase):
             self.assertIsNotNone(res, f"Expected match for {q}")
         elapsed_ms = (time.perf_counter() - t0) * 1000
         self.assertLess(elapsed_ms, 50, f"Cached lookups took {elapsed_ms:.2f}ms")
+
+        search_res = olympic_data.search_athletes("Neeraj Chopra")
+        self.assertTrue(len(search_res) >= 1)
+        self.assertEqual(search_res[0]["Name"], "Neeraj Chopra")
+        summary = olympic_data.get_athlete_summary("Michael Fred Phelps, II")
+        self.assertEqual(summary["medals"]["Gold"], 23)
 
 
 if __name__ == "__main__":

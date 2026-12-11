@@ -108,7 +108,7 @@ def _extract_aliases(raw_name):
 
 
 def _ensure_loaded():
-    """Load and index the Olympic CSV once per process."""
+    """Load and index the Olympic CSV once per process with compact memory usage."""
     global _LOADED
     if _LOADED:
         return
@@ -117,76 +117,109 @@ def _ensure_loaded():
         if _LOADED:
             return
 
-        raw_records = {}
+        if not os.path.isfile(CSV_FILE):
+            raise FileNotFoundError(f"Olympic dataset not found at {CSV_FILE}")
 
-        with open(CSV_FILE, "r", encoding="utf-8") as file:
-            reader = csv.DictReader(file)
+        raw_records = {}
+        str_pool = {}
+        tuple_pool = {}
+
+        def _intern_str(val):
+            pooled = str_pool.get(val)
+            if pooled is None:
+                str_pool[val] = val
+                return val
+            return pooled
+
+        def _intern_tuple(items):
+            if not items:
+                return ()
+            tup = tuple(sorted(items))
+            pooled = tuple_pool.get(tup)
+            if pooled is None:
+                tuple_pool[tup] = tup
+                return tup
+            return pooled
+
+        with open(CSV_FILE, "r", encoding="utf-8", newline="") as file:
+            reader = csv.reader(file)
+            header = next(reader, None)
+            if not header:
+                _LOADED = True
+                return
+
+            col_idx = {col: idx for idx, col in enumerate(header)}
+            idx_id = col_idx["ID"]
+            idx_name = col_idx["Name"]
+            idx_team = col_idx["Team"]
+            idx_noc = col_idx["NOC"]
+            idx_games = col_idx["Games"]
+            idx_sport = col_idx["Sport"]
+            idx_event = col_idx["Event"]
+            idx_medal = col_idx["Medal"]
+
             for row in reader:
-                name = row["Name"].strip()
+                if len(row) <= idx_medal:
+                    continue
+
+                name = row[idx_name].strip()
                 if not name:
                     continue
 
                 name_lower = name.lower()
                 rec = raw_records.get(name_lower)
                 if rec is None:
-                    rec = {
-                        "id": row["ID"],
-                        "name": name,
-                        "teams": set(),
-                        "nocs": set(),
-                        "games": set(),
-                        "events": set(),
-                        "sports": set(),
-                        "medals": {"Gold": 0, "Silver": 0, "Bronze": 0},
-                    }
+                    # [id, name, gold, silver, bronze, teams_set, nocs_set, games_set, events_set, sports_set]
+                    rec = [row[idx_id], name, 0, 0, 0, set(), set(), set(), set(), set()]
                     raw_records[name_lower] = rec
 
-                medal = row["Medal"].strip()
-                if medal in rec["medals"]:
-                    rec["medals"][medal] += 1
+                medal = row[idx_medal].strip()
+                if medal == "Gold":
+                    rec[2] += 1
+                elif medal == "Silver":
+                    rec[3] += 1
+                elif medal == "Bronze":
+                    rec[4] += 1
 
-                team = row["Team"].strip()
+                team = row[idx_team].strip()
                 if team:
-                    rec["teams"].add(team)
+                    rec[5].add(_intern_str(team))
 
-                noc = row["NOC"].strip()
+                noc = row[idx_noc].strip()
                 if noc:
-                    rec["nocs"].add(noc)
+                    rec[6].add(_intern_str(noc))
 
-                game = row["Games"].strip()
+                game = row[idx_games].strip()
                 if game:
-                    rec["games"].add(game)
+                    rec[7].add(_intern_str(game))
 
-                event = row["Event"].strip()
+                event = row[idx_event].strip()
                 if event:
-                    rec["events"].add(event)
+                    rec[8].add(_intern_str(event))
 
-                sport = row["Sport"].strip()
+                sport = row[idx_sport].strip()
                 if sport:
-                    rec["sports"].add(sport)
+                    rec[9].add(_intern_str(sport))
 
-        for name_lower, rec in raw_records.items():
-            teams = sorted(rec["teams"])
-            nocs = sorted(rec["nocs"])
-            games = sorted(rec["games"])
-            events = sorted(rec["events"])
-            sports = sorted(rec["sports"])
+        # Drain raw_records in-place to avoid holding temporary sets and final records together
+        while raw_records:
+            name_lower, rec = raw_records.popitem()
+            athlete_name = rec[1]
+            compact = (
+                rec[0],                 # 0: id
+                athlete_name,           # 1: name
+                rec[2],                 # 2: gold
+                rec[3],                 # 3: silver
+                rec[4],                 # 4: bronze
+                _intern_tuple(rec[5]),  # 5: teams
+                _intern_tuple(rec[6]),  # 6: nocs
+                _intern_tuple(rec[7]),  # 7: games
+                _intern_tuple(rec[8]),  # 8: events
+                _intern_tuple(rec[9]),  # 9: sports
+            )
+            _SUMMARIES[name_lower] = compact
 
-            _SUMMARIES[name_lower] = {
-                "id": rec["id"],
-                "name": rec["name"],
-                "team": teams[0] if teams else "Not available",
-                "teams": teams,
-                "nocs": nocs,
-                "sport": sports[0] if sports else "Not available",
-                "sports": sports,
-                "medals": rec["medals"],
-                "events": events,
-                "games": games,
-                "appearances": len(games),
-            }
-
-            exact_norm = _normalize_phrase(rec["name"])
+            exact_norm = _normalize_phrase(athlete_name)
             if exact_norm and exact_norm not in _EXACT_NORMALIZED:
                 _EXACT_NORMALIZED[exact_norm] = name_lower
 
@@ -195,19 +228,52 @@ def _ensure_loaded():
                 if tokens[0] not in _SINGLE_WORD_INDEX:
                     _SINGLE_WORD_INDEX[tokens[0]] = name_lower
 
-            for alias in _extract_aliases(rec["name"]):
-                _ALIAS_INDEX.setdefault(alias, []).append(name_lower)
+            for alias in _extract_aliases(athlete_name):
+                existing = _ALIAS_INDEX.get(alias)
+                if existing is None:
+                    _ALIAS_INDEX[alias] = name_lower
+                elif isinstance(existing, str):
+                    if existing != name_lower:
+                        _ALIAS_INDEX[alias] = (existing, name_lower)
+                else:
+                    if name_lower not in existing:
+                        _ALIAS_INDEX[alias] = existing + (name_lower,)
+
                 alias_tokens = alias.split()
                 if len(alias_tokens) == 2:
                     bucket_key = (alias_tokens[0][0], alias_tokens[1][0])
-                    _FUZZY_BUCKETS.setdefault(bucket_key, []).append(alias)
+                    _FUZZY_BUCKETS.setdefault(bucket_key, set()).add(alias)
 
-        # Deduplicate fuzzy bucket entries for faster close-match checks
         for key, bucket in _FUZZY_BUCKETS.items():
-            _FUZZY_BUCKETS[key] = list(dict.fromkeys(bucket))
+            _FUZZY_BUCKETS[key] = tuple(bucket)
 
         _ORDERED_NAMES.extend(sorted(_SUMMARIES.keys()))
         _LOADED = True
+
+
+def _build_summary_dict(compact):
+    teams = list(compact[5])
+    nocs = list(compact[6])
+    games = list(compact[7])
+    events = list(compact[8])
+    sports = list(compact[9])
+    return {
+        "id": compact[0],
+        "name": compact[1],
+        "team": teams[0] if teams else "Not available",
+        "teams": teams,
+        "nocs": nocs,
+        "sport": sports[0] if sports else "Not available",
+        "sports": sports,
+        "medals": {
+            "Gold": compact[2],
+            "Silver": compact[3],
+            "Bronze": compact[4],
+        },
+        "events": events,
+        "games": games,
+        "appearances": len(games),
+    }
 
 
 def preload_index():
@@ -226,7 +292,7 @@ def search_athletes(name):
     prefix = search_name + " "
 
     if search_name in _SUMMARIES:
-        s = _SUMMARIES[search_name]
+        s = _build_summary_dict(_SUMMARIES[search_name])
         results.append({
             "ID": s["id"],
             "Name": s["name"],
@@ -242,7 +308,7 @@ def search_athletes(name):
         if name_lower == search_name:
             continue
         if name_lower.startswith(prefix):
-            s = _SUMMARIES[name_lower]
+            s = _build_summary_dict(_SUMMARIES[name_lower])
             results.append({
                 "ID": s["id"],
                 "Name": s["name"],
@@ -263,26 +329,29 @@ def get_athlete_summary(name):
     """Return aggregated Olympic summary for an athlete's exact name."""
     _ensure_loaded()
     search_name = name.lower().strip()
-    return _SUMMARIES.get(search_name)
+    compact = _SUMMARIES.get(search_name)
+    return _build_summary_dict(compact) if compact else None
 
 
 def _resolve_alias_candidates(candidates):
     """Resolve alias matches cleanly without conflating distinct unrelated athletes."""
     if not candidates:
         return None
+    if isinstance(candidates, str):
+        return candidates
     if len(candidates) == 1:
         return candidates[0]
 
     # If multiple entries share the same sport and appear to be the same athlete
     # across dataset eras (e.g. 'Simone Biles' vs 'Simone Arianne Biles'), pick the
     # highest-medal / most recent primary entry rather than dropping the match.
-    sports = {tuple(_SUMMARIES[c]["sports"]) for c in candidates}
+    sports = {_SUMMARIES[c][9] for c in candidates}
     if len(sports) == 1:
         return max(
             candidates,
             key=lambda c: (
-                sum(_SUMMARIES[c]["medals"].values()),
-                _SUMMARIES[c]["appearances"],
+                _SUMMARIES[c][2] + _SUMMARIES[c][3] + _SUMMARIES[c][4],
+                len(_SUMMARIES[c][7]),
                 -len(c),
             ),
         )
@@ -336,7 +405,7 @@ def find_athletes_from_message(
                 matched_keys.append(matched_key)
                 used_positions.update(span)
                 if len(matched_keys) >= max_results:
-                    return [_SUMMARIES[k] for k in matched_keys]
+                    return [_build_summary_dict(_SUMMARIES[k]) for k in matched_keys]
 
     # Pass 2: optional fuzzy match for 2-word athlete names with minor typos (e.g. "Micheal Phelps")
     if allow_fuzzy and not matched_keys and len(tokens) >= 2:
@@ -374,7 +443,7 @@ def find_athletes_from_message(
                 if len(matched_keys) >= max_results:
                     break
 
-    return [_SUMMARIES[k] for k in matched_keys]
+    return [_build_summary_dict(_SUMMARIES[k]) for k in matched_keys]
 
 
 def find_athlete_from_message(message):

@@ -4,6 +4,7 @@ from flask import Flask, render_template, request, jsonify, session
 from dotenv import load_dotenv
 from openai import OpenAI
 import os
+import sys
 import threading
 import uuid
 
@@ -20,6 +21,27 @@ app.secret_key = os.getenv("FLASK_SECRET_KEY")
 client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-6-luna")
 
+_PRELOAD_STARTED = False
+_PRELOAD_LOCK = threading.Lock()
+
+
+def _start_background_preload():
+    global _PRELOAD_STARTED
+    with _PRELOAD_LOCK:
+        if _PRELOAD_STARTED:
+            return
+        _PRELOAD_STARTED = True
+        threading.Thread(target=preload_index, daemon=True).start()
+
+
+# Warm Olympic index automatically when imported inside Gunicorn or Render
+if (
+    "gunicorn" in (sys.argv[0] if sys.argv else "").lower()
+    or "gunicorn" in os.getenv("SERVER_SOFTWARE", "").lower()
+    or os.getenv("RENDER", "").lower() == "true"
+):
+    _start_background_preload()
+
 
 def _get_chat_session_id():
     chat_session_id = session.get("chat_session_id")
@@ -32,6 +54,11 @@ def _get_chat_session_id():
 @app.route("/")
 def home():
     return render_template("index.html")
+
+
+@app.route("/health", methods=["GET"])
+def health_check():
+    return jsonify({"status": "ok"}), 200
 
 # ===============================
 # REGISTRATION
@@ -430,6 +457,8 @@ def logout():
 # ===============================
 
 if __name__ == "__main__":
-    if os.environ.get("WERKZEUG_RUN_MAIN") == "true" or not app.debug:
-        threading.Thread(target=preload_index, daemon=True).start()
-    app.run(debug=True)
+    debug_mode = os.getenv("FLASK_DEBUG", "false").lower() in ("1", "true", "yes")
+    if not debug_mode or os.environ.get("WERKZEUG_RUN_MAIN") == "true":
+        _start_background_preload()
+    port = int(os.getenv("PORT", "5000"))
+    app.run(host="0.0.0.0", port=port, debug=debug_mode)
